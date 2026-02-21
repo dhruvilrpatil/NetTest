@@ -6,6 +6,13 @@ import java.util.*;
  * Reinforcement Learning Agent implementing Q-Learning
  * with epsilon-greedy exploration for network attack simulation.
  *
+ * Supports 5 DYNAMIC NON-STATIONARY CONDITIONS:
+ *  1. Firewall activation after episode 30
+ *  2. Server credential patch after 5 exploits
+ *  3. IDS triggered by >3 consecutive port scans
+ *  4. Exploit success = exploitabilityScore × random(0..1)
+ *  5. Honeypot trap on PC1 → Router direct move
+ *
  * Actions:
  *   0 = Scan Port
  *   1 = Attempt Login
@@ -40,6 +47,7 @@ public class RLAgent {
     public static final double REWARD_PRIV_ESCALATION = 20.0;
     public static final double REWARD_ADMIN_ACCESS = 100.0;
     public static final double REWARD_INVALID_MOVE = -5.0;
+    public static final double REWARD_HONEYPOT = -20.0;
 
     private final QTable qTable;
     private final Random random;
@@ -86,28 +94,32 @@ public class RLAgent {
 
     /**
      * Encode current state as string key for Q-table.
+     * Includes IDS and firewall flags so the agent can distinguish environment states.
      */
-    public String encodeState() {
+    public String encodeState(NetworkEnvironment env) {
         StringBuilder sb = new StringBuilder();
         sb.append(currentNode.getName()).append("_");
         sb.append(accessLevel).append("_");
         sb.append(currentNode.isPortScanned() ? "1" : "0").append("_");
         sb.append(currentNode.isCompromised() ? "1" : "0").append("_");
         sb.append(knownCredentials.contains(currentNode.getName()) ? "1" : "0").append("_");
-        sb.append(visitedNodes.size());
+        sb.append(visitedNodes.size()).append("_");
+        sb.append(env.isFirewallActive() ? "F" : "f").append("_");
+        sb.append(env.isIdsTriggered() ? "I" : "i").append("_");
+        sb.append(env.isServerCredentialPatched() ? "P" : "p");
         return sb.toString();
     }
 
     /**
      * Choose an action using epsilon-greedy strategy.
      */
-    public int chooseAction() {
+    public int chooseAction(NetworkEnvironment env) {
         if (random.nextDouble() < epsilon) {
             // Explore: random action
             return random.nextInt(ACTION_COUNT);
         } else {
             // Exploit: best known action
-            String state = encodeState();
+            String state = encodeState(env);
             return qTable.getBestAction(state, ACTION_COUNT);
         }
     }
@@ -116,10 +128,17 @@ public class RLAgent {
      * Execute the chosen action in the environment and return reward.
      */
     public StepResult step(int action, NetworkEnvironment env) {
-        String stateBefore = encodeState();
+        String stateBefore = encodeState(env);
         double reward;
         boolean done = false;
         String actionDesc;
+
+        // ── Condition 3: IDS — track consecutive port scans ──
+        if (action == ACTION_SCAN_PORT) {
+            env.recordPortScan();
+        } else {
+            env.resetConsecutiveScans();
+        }
 
         switch (action) {
             case ACTION_SCAN_PORT:
@@ -127,7 +146,7 @@ public class RLAgent {
                 actionDesc = "Scan Port @ " + currentNode.getName();
                 break;
             case ACTION_ATTEMPT_LOGIN:
-                reward = doAttemptLogin();
+                reward = doAttemptLogin(env);
                 actionDesc = "Attempt Login @ " + currentNode.getName();
                 if (reward == REWARD_ADMIN_ACCESS) {
                     done = true;
@@ -135,15 +154,19 @@ public class RLAgent {
                 }
                 break;
             case ACTION_MOVE:
-                reward = doMove();
+                reward = doMove(env);
                 actionDesc = "Move To " + currentNode.getName();
+                // Check if honeypot was triggered (reward will be REWARD_HONEYPOT)
+                if (reward == REWARD_HONEYPOT) {
+                    actionDesc = "⚠ HONEYPOT @ Router → Reset to PC1";
+                }
                 break;
             case ACTION_EXPLOIT:
-                reward = doExploit();
+                reward = doExploit(env);
                 actionDesc = "Exploit Service @ " + currentNode.getName();
                 break;
             case ACTION_PRIV_ESCALATION:
-                reward = doPrivilegeEscalation();
+                reward = doPrivilegeEscalation(env);
                 actionDesc = "Priv Escalation @ " + currentNode.getName();
                 if (accessLevel >= 3) {
                     done = true;
@@ -157,7 +180,7 @@ public class RLAgent {
                 break;
         }
 
-        String stateAfter = encodeState();
+        String stateAfter = encodeState(env);
 
         // Q-Learning update: Q(s,a) = Q(s,a) + alpha * [R + gamma * max Q(s',a') - Q(s,a)]
         double oldQ = qTable.getQ(stateBefore, action);
@@ -171,14 +194,14 @@ public class RLAgent {
         return new StepResult(reward, done, actionDesc);
     }
 
+    // ────────────────────── ACTION IMPLEMENTATIONS ──────────────────────
+
     /**
      * Scan open ports on the current node.
      */
     private double doScanPort() {
         String key = currentNode.getName();
         if (scannedPorts.contains(key)) {
-            // Already scanned — still give small reward first time concept,
-            // but penalize repeated scan
             return REWARD_INVALID_MOVE;
         }
         scannedPorts.add(key);
@@ -189,10 +212,17 @@ public class RLAgent {
 
     /**
      * Attempt login on the current node.
+     * Condition 2: If server credentials are patched, login on Server always fails with -6.
      */
-    private double doAttemptLogin() {
+    private double doAttemptLogin(NetworkEnvironment env) {
         currentNode.setLoginAttempted(true);
         String cred = currentNode.getCredentialStatus();
+
+        // ── Condition 2: Patched server — always fail ──
+        if (currentNode.getName().equals("Server") && env.isServerCredentialPatched()) {
+            attackPath.add("Login FAIL (patched) " + currentNode.getName());
+            return -6.0; // Special penalty for patched server
+        }
 
         // Success probability based on credential weakness
         double successProb;
@@ -204,7 +234,6 @@ public class RLAgent {
                 successProb = 0.9;
                 break;
             case "none":
-                // If port was scanned and exploited, higher chance
                 if (currentNode.isCompromised()) {
                     successProb = 0.7;
                 } else if (currentNode.isPortScanned()) {
@@ -230,6 +259,11 @@ public class RLAgent {
             if (accessLevel < 1) accessLevel = 1;
             attackPath.add("Login " + currentNode.getName());
 
+            // Track server exploit for Condition 2
+            if (currentNode.getName().equals("Server")) {
+                env.recordServerExploit();
+            }
+
             // Check for admin access on server with default creds
             if (currentNode.getName().equals("Server") && cred.equals("default")) {
                 accessLevel = 3;
@@ -245,43 +279,84 @@ public class RLAgent {
 
     /**
      * Move to the next neighbor node.
+     * Condition 1: Firewall — Router→Database movement only 40% chance, fail = -8.
+     * Condition 5: Honeypot — PC1→Router direct = trap, -20, forced back to PC1.
      */
-    private double doMove() {
+    private double doMove(NetworkEnvironment env) {
         List<Node> neighbors = currentNode.getNeighbors();
         if (neighbors.isEmpty()) {
             return REWARD_INVALID_MOVE;
         }
-        // Cycle through neighbors
+
         movePointer = movePointer % neighbors.size();
         Node target = neighbors.get(movePointer);
         movePointer++;
 
+        String fromNode = currentNode.getName();
+
+        // ── Condition 5: Honeypot trap — PC1 → Router ──
+        if (fromNode.equals("PC1") && target.getName().equals("Router")) {
+            // Trigger honeypot
+            currentNode = env.getPc1();
+            knownCredentials.clear();
+            visitedNodes.clear();
+            visitedNodes.add("PC1");
+            attackPath.add("⚠ HONEYPOT PC1→Router → Back to PC1");
+            env.setPreviousNodeName("PC1");
+            return REWARD_HONEYPOT;
+        }
+
+        // ── Condition 1: Firewall — Router → Database movement restricted ──
+        if (env.isFirewallActive() && fromNode.equals("Router") && target.getName().equals("Database")) {
+            if (random.nextDouble() > 0.4) {
+                // Movement blocked by firewall
+                attackPath.add("Move BLOCKED (Firewall) Router→Database");
+                return -8.0; // Enhanced penalty under firewall
+            }
+        }
+
+        env.setPreviousNodeName(fromNode);
         currentNode = target;
         visitedNodes.add(target.getName());
         attackPath.add("Move " + target.getName());
-        return -1.0; // Small cost for movement to encourage efficiency
+        return -1.0; // Small cost for movement
     }
 
     /**
      * Exploit a service on the current node.
+     * Condition 4: ExploitSuccessProbability = exploitabilityScore × random(0..1)
+     * Condition 1: Firewall active → successful exploit reward +5 bonus
      */
-    private double doExploit() {
+    private double doExploit(NetworkEnvironment env) {
         if (!currentNode.isPortScanned()) {
-            // Can't exploit without scanning first
             return REWARD_INVALID_MOVE;
         }
         if (currentNode.isCompromised()) {
-            // Already exploited
             return REWARD_INVALID_MOVE;
         }
 
-        double exploitChance = currentNode.getExploitabilityScore();
-        if (random.nextDouble() < exploitChance) {
+        // ── Condition 4: Exploit success = exploitabilityScore × random ──
+        double exploitChance = currentNode.getExploitabilityScore() * random.nextDouble();
+
+        if (exploitChance > 0.35) { // Threshold for success
             currentNode.setCompromised(true);
             knownCredentials.add(currentNode.getName());
             if (accessLevel < 2) accessLevel = 2;
             attackPath.add("Exploit " + currentNode.getName());
-            return REWARD_SUCCESSFUL_LOGIN;
+
+            // Track server exploit for Condition 2
+            if (currentNode.getName().equals("Server")) {
+                env.recordServerExploit();
+            }
+
+            double reward = REWARD_SUCCESSFUL_LOGIN;
+
+            // ── Condition 1: Firewall active → exploit reward bonus ──
+            if (env.isFirewallActive()) {
+                reward += 5.0;
+            }
+
+            return reward;
         } else {
             return REWARD_FAILED_LOGIN;
         }
@@ -289,23 +364,28 @@ public class RLAgent {
 
     /**
      * Attempt privilege escalation on the current node.
+     * Condition 3: IDS triggered → escalation success probability -40%, penalty -4.
      */
-    private double doPrivilegeEscalation() {
+    private double doPrivilegeEscalation(NetworkEnvironment env) {
         if (!currentNode.isCompromised()) {
             return REWARD_INVALID_MOVE;
         }
         if (accessLevel >= 3) {
-            return REWARD_INVALID_MOVE; // Already admin
+            return REWARD_INVALID_MOVE;
         }
 
         double escalationChance;
         if (currentNode.getName().equals("Router") && currentNode.getCredentialStatus().equals("none")) {
-            // No firewall = easy escalation
             escalationChance = 0.8;
         } else if (currentNode.getName().equals("Database")) {
             escalationChance = 0.7;
         } else {
             escalationChance = 0.5;
+        }
+
+        // ── Condition 3: IDS — reduce escalation success by 40% ──
+        if (env.isIdsTriggered()) {
+            escalationChance *= 0.6; // 40% reduction
         }
 
         if (random.nextDouble() < escalationChance) {
@@ -318,7 +398,12 @@ public class RLAgent {
             }
             return REWARD_PRIV_ESCALATION;
         } else {
-            return REWARD_FAILED_LOGIN;
+            double penalty = REWARD_FAILED_LOGIN;
+            // ── Condition 3: IDS — extra -4 penalty ──
+            if (env.isIdsTriggered()) {
+                penalty -= 4.0;
+            }
+            return penalty;
         }
     }
 

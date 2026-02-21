@@ -8,13 +8,17 @@ import java.util.function.Consumer;
 /**
  * Manages the Q-Learning training loop across episodes.
  * Runs training on a background thread to avoid blocking the UI.
+ *
+ * Passes episode number to NetworkEnvironment so dynamic conditions
+ * (firewall, IDS, credential patch, honeypot) can activate over time.
  */
 public class TrainingManager {
 
     private final NetworkEnvironment environment;
     private final RLAgent agent;
-    private final int totalEpisodes;
-    private final int maxStepsPerEpisode;
+    private int totalEpisodes;
+    private int maxStepsPerEpisode;
+    private volatile int stepDelay = 30;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean paused = new AtomicBoolean(false);
@@ -56,6 +60,8 @@ public class TrainingManager {
                 }
                 if (!running.get()) break;
 
+                // Prepare dynamic conditions for this episode
+                environment.prepareForEpisode(episode);
                 environment.reset();
                 agent.reset(environment.getPc1());
 
@@ -69,7 +75,7 @@ public class TrainingManager {
                     }
                     if (!running.get()) break;
 
-                    int action = agent.chooseAction();
+                    int action = agent.chooseAction(environment);
                     RLAgent.StepResult result = agent.step(action, environment);
 
                     totalReward += result.reward;
@@ -80,13 +86,16 @@ public class TrainingManager {
                         StepUpdate update = new StepUpdate(
                             episode, steps, result.actionDescription, result.reward,
                             totalReward, agent.getEpsilon(), agent.getCurrentNode(),
-                            result.done
+                            result.done,
+                            environment.isFirewallActive(),
+                            environment.isIdsTriggered(),
+                            environment.isServerCredentialPatched()
                         );
                         onStepUpdate.accept(update);
                     }
 
                     // Delay for visualization
-                    try { Thread.sleep(30); } catch (InterruptedException e) { break; }
+                    try { Thread.sleep(stepDelay); } catch (InterruptedException e) { break; }
 
                     if (result.done) {
                         success = true;
@@ -139,7 +148,72 @@ public class TrainingManager {
         agent.setEpsilon(1.0);
         bestPath.clear();
         bestReward = Double.NEGATIVE_INFINITY;
-        environment.reset();
+        environment.fullReset(); // Full reset clears persistent counters too
+    }
+
+    /**
+     * Run a single training episode asynchronously. Useful for quickly
+     * letting the agent explore after a dynamic change (e.g. new node added).
+     * Does nothing if the main training loop is currently running.
+     */
+    public void runSingleEpisodeAsync() {
+        if (running.get()) return;
+
+        Thread t = new Thread(() -> {
+            int episode = results.size() + 1;
+            // Prepare and reset environment for this one-off episode
+            environment.prepareForEpisode(episode);
+            environment.reset();
+            agent.reset(environment.getPc1());
+
+            double totalReward = 0;
+            int steps = 0;
+            boolean success = false;
+
+            for (int step = 0; step < maxStepsPerEpisode; step++) {
+                int action = agent.chooseAction(environment);
+                RLAgent.StepResult result = agent.step(action, environment);
+
+                totalReward += result.reward;
+                steps++;
+
+                if (onStepUpdate != null) {
+                    StepUpdate update = new StepUpdate(
+                        episode, steps, result.actionDescription, result.reward,
+                        totalReward, agent.getEpsilon(), agent.getCurrentNode(),
+                        result.done,
+                        environment.isFirewallActive(),
+                        environment.isIdsTriggered(),
+                        environment.isServerCredentialPatched()
+                    );
+                    onStepUpdate.accept(update);
+                }
+
+                try { Thread.sleep(stepDelay); } catch (InterruptedException ignored) {}
+
+                if (result.done) {
+                    success = true;
+                    break;
+                }
+            }
+
+            agent.decayEpsilon();
+
+            EpisodeResult episodeResult = new EpisodeResult(episode, steps, totalReward, success);
+            results.add(episodeResult);
+
+            if (success && totalReward > bestReward) {
+                bestReward = totalReward;
+                bestPath = agent.getAttackPath();
+            }
+
+            if (onEpisodeComplete != null) {
+                onEpisodeComplete.accept(episodeResult);
+            }
+        }, "SingleEpisodeThread");
+
+        t.setDaemon(true);
+        t.start();
     }
 
     public boolean isRunning() { return running.get(); }
@@ -152,8 +226,16 @@ public class TrainingManager {
     public void setOnEpisodeComplete(Consumer<EpisodeResult> callback) { this.onEpisodeComplete = callback; }
     public void setOnTrainingComplete(Runnable callback) { this.onTrainingComplete = callback; }
 
+    public void setStepDelay(int millis) { this.stepDelay = Math.max(1, millis); }
+    public int getStepDelay() { return stepDelay; }
+    public void setTotalEpisodes(int n) { this.totalEpisodes = n; }
+    public void setMaxStepsPerEpisode(int n) { this.maxStepsPerEpisode = n; }
+    public int getTotalEpisodes() { return totalEpisodes; }
+    public int getMaxStepsPerEpisode() { return maxStepsPerEpisode; }
+
     /**
      * Data class for per-step UI updates.
+     * Now includes dynamic condition flags for status display.
      */
     public static class StepUpdate {
         public final int episode;
@@ -164,10 +246,14 @@ public class TrainingManager {
         public final double epsilon;
         public final Node agentNode;
         public final boolean done;
+        public final boolean firewallActive;
+        public final boolean idsTriggered;
+        public final boolean serverPatched;
 
         public StepUpdate(int episode, int step, String actionDescription,
                           double reward, double totalReward, double epsilon,
-                          Node agentNode, boolean done) {
+                          Node agentNode, boolean done,
+                          boolean firewallActive, boolean idsTriggered, boolean serverPatched) {
             this.episode = episode;
             this.step = step;
             this.actionDescription = actionDescription;
@@ -176,6 +262,9 @@ public class TrainingManager {
             this.epsilon = epsilon;
             this.agentNode = agentNode;
             this.done = done;
+            this.firewallActive = firewallActive;
+            this.idsTriggered = idsTriggered;
+            this.serverPatched = serverPatched;
         }
     }
 

@@ -7,6 +7,7 @@ com\nettest\SimulatorController.class
 com\nettest\TrainingManager.class
 module-info.class
 com\nettest\TrainingManager$StepUpdate.class
+com\nettest\OllamaClient.class
 com\nettest\Node.class
 com\nettest\TrainingManager$EpisodeResult.class
 com\nettest\NetworkEnvironment.class
